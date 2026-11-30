@@ -1,0 +1,13 @@
+version,update,max_rank_peak_allocated_GiB,cumulative_rank_allocator_retries
+Before,0,206.33,0
+Before,1,230.76,9
+Before,2,230.76,35
+Before,3,230.76,81
+Before,4,230.76,132
+Before,5,230.76,213
+After,0,133.57,0
+After,1,163.52,0
+After,2,163.52,0
+After,3,163.52,0
+After,4,163.52,0
+After,5,163.52,0
