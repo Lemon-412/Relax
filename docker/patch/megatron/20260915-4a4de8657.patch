@@ -11814,4 +11814,59 @@ diff --git a/megatron/core/transformer/transformer_config.py b/megatron/core/tra
              mok_mxfp8 = (
                  self.fp8 is not None and self.fp8_recipe == Fp8Recipe.mxfp8 and self.fp8_param
              )
+diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/transformer/hyper_connection.py
+--- a/megatron/core/transformer/hyper_connection.py
++++ b/megatron/core/transformer/hyper_connection.py
+@@ -909,6 +909,30 @@
+ # ============================================================================
+ 
+ 
++def _checkpoint_gated_residual_head(module, hidden_states):
++    """Opt-in native head recomputation; replay preserves FSDP module hooks."""
++    from relax.utils.env import Envs
++
++    if (
++        not Envs.RELAX_QWEN38_HC_HEAD_RECOMPUTE
++        or not module.training
++        or not torch.is_grad_enabled()
++        or not hidden_states.requires_grad
++    ):
++        return None
++    from megatron.core.tensor_parallel import checkpoint
++    from megatron.core.tensor_parallel.random import is_checkpointing
++    from megatron.core.transformer.cuda_graphs import is_graph_capturing, is_graph_warmup
++
++    if is_checkpointing() or is_graph_warmup() or is_graph_capturing():
++        return None
++    if not module.config.bf16 or module.config.fp8 or module.config.fp4:
++        raise ValueError("HC head recomputation requires BF16")
++    # Re-enter __call__ on replay: invoking forward directly would bypass
++    # the pre-forward parameter-gather hooks on non-unit FSDP modules.
++    return checkpoint(module, False, hidden_states)
++
++
+ def gated_residual_group_rmsnorm(x: Tensor, weight: Tensor, n: int, eps: float) -> Tensor:
+     """Zero-centered RMSNorm applied independently to each of the ``n`` residual streams.
+ 
+@@ -956,6 +980,9 @@
+     """Normalize flattened MTP hidden streams, matching the SGLang draft model."""
+ 
+     def forward(self, hidden_states: Tensor) -> Tensor:
++        checkpointed = _checkpoint_gated_residual_head(self, hidden_states)
++        if checkpointed is not None:
++            return checkpointed
+         shape = hidden_states.shape
+         assert shape[-2:] == (self.num_streams, self.hidden_size)
+         # MTP normalizes n*H jointly; backbone HC keeps independent stream norms.
+@@ -1160,6 +1187,9 @@
+ 
+     def forward(self, hidden_states: Tensor) -> Tensor:  # type: ignore[override]
+         """[s, b, n*C] streams -> [s, b, C] mixed output."""
++        checkpointed = _checkpoint_gated_residual_head(self, hidden_states)
++        if checkpointed is not None:
++            return checkpointed
+         block_input, _ = self._mix(hidden_states)
+         return block_input
+ 
+
 # END blackwell
