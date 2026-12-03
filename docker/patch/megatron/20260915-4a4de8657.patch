@@ -11944,4 +11944,68 @@ diff --git a/megatron/core/transformer/ple_input_halo_cp.py b/megatron/core/tran
 +            pieces.append(pointwise(*inputs))
 +    return tuple(torch.cat([piece[i] for piece in pieces], dim=0) for i in range(2))
 
+diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
+--- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
++++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
+@@ -521,6 +521,8 @@
+     ):
+         from relax.utils.env import Envs
+         if any(getattr(layer, "_relax_qsa_attention_retained", False) for layer in self.layers):
++            if Envs.RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD:
++                raise ValueError("Checkpoint CPU offload requires native full-layer recomputation")
+             from relax.models.qwen3_8.qsa_bridge_recompute import qsa_bridge_checkpointed_forward
+ 
+             return qsa_bridge_checkpointed_forward(self, hidden_states, attention_mask, context, context_mask, rotary_pos_emb, attention_bias, packed_seq_params, padding_mask, use_inner_fp8_context, visual_pos_masks, deepstack_visual_embeds)
+@@ -609,7 +611,7 @@
+ 
+         deepstack_visual_embeds_tuple = tuple(deepstack_visual_embeds) if deepstack_visual_embeds else ()
+ 
+-        def checkpoint_handler(forward_func):
++        def native_checkpoint_handler(forward_func):
+             """Determines whether to use the `te_checkpoint` or `tensor_parallel.checkpoint`"""
+             if self.config.fp8:
+                 return te_checkpoint(
+@@ -639,6 +641,41 @@
+                     visual_pos_masks,
+                     *deepstack_visual_embeds_tuple,
+                 )
++
++        def checkpoint_handler(forward_func):
++            from relax.utils.env import Envs
++            from megatron.core.transformer.cuda_graphs import is_graph_capturing, is_graph_warmup
++
++            if not Envs.RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD or is_graph_warmup() or is_graph_capturing():
++                return native_checkpoint_handler(forward_func)
++            if (
++                not self.config.bf16
++                or self.config.fp8
++                or self.config.fp4
++                or self.config.distribute_saved_activations
++                or visual_pos_masks is not None
++                or deepstack_visual_embeds
++                or self.config.recompute_method != "uniform"
++                or self.config.recompute_num_layers != 2
++            ):
++                raise ValueError("Checkpoint offload requires text-only BF16 uniform2 without distributed saved activations")
++            from relax.models.qwen3_8.checkpoint_offload import CheckpointPrefetchState, checkpoint_input_offload
++
++            copy_stream = None
++            if Envs.RELAX_QWEN38_CHECKPOINT_ASYNC_D2H:
++                if not hasattr(self, "_checkpoint_offload_stream"):
++                    self._checkpoint_offload_stream = torch.cuda.Stream(device=hidden_states.device)
++                copy_stream = self._checkpoint_offload_stream
++            prefetch_state = None
++            if Envs.RELAX_QWEN38_CHECKPOINT_H2D_PREFETCH:
++                if not hasattr(self, "_checkpoint_prefetch_state"):
++                    self._checkpoint_prefetch_state = CheckpointPrefetchState()
++                prefetch_state = self._checkpoint_prefetch_state
++            with checkpoint_input_offload(
++                hidden_states, copy_stream, prefetch_state,
++                chunk_bytes=Envs.RELAX_QWEN38_CHECKPOINT_CHUNK_BYTES,
++            ):
++                return native_checkpoint_handler(forward_func)
+ 
+         if self.config.recompute_method == "uniform":
+             # Uniformly divide the total number of Transformer layers and checkpoint
+
 # END blackwell
