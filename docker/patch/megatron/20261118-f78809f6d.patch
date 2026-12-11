@@ -11030,10 +11030,9 @@ index 07be971..1f1c96a 100644
 
      def broadcast_params(self):
 diff --git a/megatron/training/checkpointing.py b/megatron/training/checkpointing.py
-index ed9ed7f..7e2dd7a 100644
 --- a/megatron/training/checkpointing.py
 +++ b/megatron/training/checkpointing.py
-@@ -15,6 +15,7 @@ import types
+@@ -15,6 +15,7 @@
  from argparse import Namespace
  from datetime import datetime
  from enum import Enum, auto
@@ -11041,10 +11040,73 @@ index ed9ed7f..7e2dd7a 100644
  from logging import DEBUG, getLogger
  from pathlib import Path
  from time import time
-@@ -636,6 +637,30 @@ def save_grads(save_dir, state_dict, iteration, grad_label):
+@@ -472,6 +473,38 @@
+     return iteration
+ 
+ 
++def _fsdp_rng_state_key(tp_group, pp_group, dp_cp_group, key_prefix='', legacy=False):
++    """Name one RNG stream by the same full grid used by torch_dist RNG shards."""
++    if tp_group is None:
++        tp_group = mpu.get_tensor_model_parallel_group()
++    if pp_group is None:
++        pp_group = mpu.get_pipeline_model_parallel_group()
++    if dp_cp_group is None:
++        dp_cp_group = mpu.get_data_parallel_group(with_context_parallel=True)
++    pp_rank, tp_rank = get_pg_rank(pp_group), get_pg_rank(tp_group)
++    if legacy:
++        return f'({pp_rank}, {tp_rank})'
++    # Version separates legacy replicas; sizes reject PP/TP/DP+CP dimension changes.
++    shape = (get_pg_size(pp_group), get_pg_size(tp_group), get_pg_size(dp_cp_group))
++    coordinate = (pp_rank, tp_rank, get_pg_rank(dp_cp_group))
++    return f'{key_prefix}v2/{shape}/{coordinate}'
++
++
++class _FSDPRNGLoadPlanner(default_planner.DefaultLoadPlanner):
++    """RNG must be complete even when unrelated model state permits partial loading."""
++
++    def create_local_plan(self):
++        plan = super().create_local_plan()
++        missing = [
++            key for key in self.state_dict
++            if key.startswith('rng_state.') and key not in self.metadata.state_dict_metadata
++        ]
++        if missing:
++            # DCP propagates planner errors collectively before reading tensor payloads.
++            raise RuntimeError(f'Missing rank-local FSDP RNG state: {missing[:4]}')
++        return plan
++
++
+ def get_rng_state(
+     ckpt_format: str,
+     tp_group: torch.distributed.ProcessGroup,
+@@ -479,6 +512,7 @@
+     dp_cp_group: Optional[torch.distributed.ProcessGroup] = None,
+     dp_group: Optional[torch.distributed.ProcessGroup] = None,
+     key_prefix: str = '',
++    legacy_fsdp_rng: bool = False,
+ ) -> Union[List[Dict[str, Any]], ShardedObject]:
+     """Collect rng state across data parallel ranks.
+ 
+@@ -535,11 +569,8 @@
+             (pp_rank, tp_rank, dp_cp_rank),
+         )
+     elif ckpt_format == 'fsdp_dtensor':
+-        # TODO: this key omits dp_cp, so dp_cp peers become replicas and restore each other's
+-        # tracker streams. Fixing it also needs the matching lookup in load_checkpoint.
+-        pp_rank = get_pg_rank(pp_group)
+-        tp_rank = get_pg_rank(tp_group)
+-        rng_state_list = {f'({pp_rank}, {tp_rank})': rng_state_list}
++        key = _fsdp_rng_state_key(tp_group, pp_group, dp_cp_group, key_prefix, legacy_fsdp_rng)
++        rng_state_list = {key: rng_state_list}
+ 
+     return rng_state_list
+ 
+@@ -634,6 +665,30 @@
+     print_rank_0(
+         f'  [{datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")}] saved {grad_label} from iteration {iteration:7d}'
      )
-
-
++
++
 +def _finalize_checkpoint_on_all_ranks(
 +    finalize_on_owner: Optional[Callable[[], None]],
 +    group: Optional[torch.distributed.ProcessGroup],
@@ -11067,15 +11129,13 @@ index ed9ed7f..7e2dd7a 100644
 +        raise error
 +    if status[0] is not None:
 +        raise RuntimeError(f"Checkpoint finalization failed on rank 0: {status[0]}")
-+
-+
+ 
+ 
  def save_checkpoint(
-     iteration,
-     model,
-@@ -1123,9 +1148,12 @@ def save_checkpoint(
+@@ -1123,9 +1178,12 @@
              if torch.distributed.is_initialized():
                  torch.distributed.barrier()
-
+ 
 -    # And update the latest iteration
 +    # Updating latest metadata is rank-0-only I/O, but all ranks must observe
 +    # its outcome before they enter NVRx's final collective or the sync barrier.
@@ -11086,11 +11146,11 @@ index ed9ed7f..7e2dd7a 100644
 +        finalize_group is None or torch.distributed.get_rank(finalize_group) == 0
      ):
          tracker_filename = get_checkpoint_tracker_filename(save_dir)
-
-@@ -1266,11 +1294,13 @@ def save_checkpoint(
+ 
+@@ -1266,11 +1324,13 @@
                              )
                              th.start()
-
+ 
 +    if not skip_weight_ckpt:
 +        publish_checkpoint = partial(_finalize_checkpoint_on_all_ranks, iter_finalize_fn, finalize_group)
          if args.async_save:
@@ -11100,13 +11160,13 @@ index ed9ed7f..7e2dd7a 100644
          else:
 -            iter_finalize_fn()
 +            publish_checkpoint()
-
+ 
      # Additional callback for one_logger (last rank)
      if not skip_weight_ckpt and (not torch.distributed.is_initialized() or is_last_rank()):
-@@ -1910,6 +1940,29 @@ def preprocess_fsdp_dtensor_state_dict(
+@@ -1910,6 +1970,29 @@
      apply(handle_mtp_in_state_dict)
      preprocess_state_dict_for_uneven_dtensor(state_dict)
-
+ 
 +    if args.pipeline_model_parallel_size > 1:
 +        from megatron.core.distributed.fsdp.src.megatron_fsdp.pp_utils import (
 +            globalize_fsdp_checkpoint_keys,
@@ -11131,18 +11191,36 @@ index ed9ed7f..7e2dd7a 100644
 +            state_dict, layer_offset, has_mtp=bool(getattr(args, "mtp_num_layers", None))
 +        )
      return state_dict
-
-
-@@ -2641,7 +2694,7 @@ def load_args_from_checkpoint(args, load_arg='load', checkpointing_context=None)
+ 
+ 
+@@ -2394,7 +2477,7 @@
+             # Keep the key if it exists as a top-level metadata entry
+             # (e.g. 'args', 'iteration') OR if any flattened sub-key
+             # exists (e.g. 'model.layer.weight' for top-level 'model').
+-            if key not in state_dict_metadata and not any(
++            if key != 'rng_state' and key not in state_dict_metadata and not any(
+                 k.startswith(key + '.') for k in state_dict_metadata
+             ):
+                 _stashed_keys[key] = state_dict.pop(key)
+@@ -2416,7 +2499,7 @@
+                     strict=args.dist_ckpt_strictness,
+                 )
+ 
+-        planner = default_planner.DefaultLoadPlanner(allow_partial_load=allow_partial_load)
++        planner = _FSDPRNGLoadPlanner(allow_partial_load=allow_partial_load)
+         torch.distributed.checkpoint.load_state_dict(
+             state_dict=state_dict, storage_reader=fs_storage_reader, planner=planner
+         )
+@@ -2641,7 +2724,7 @@
      return args, checkpoint_args
-
-
+ 
+ 
 -def _maybe_setup_gpt_to_hybrid_load(args, ckpt_args, model):
 +def _maybe_setup_gpt_to_hybrid_load(args, ckpt_args, model, checkpoint_hybrid_pattern=None):
      """Detect a GPT (pure transformer) checkpoint being loaded into a HybridModel run.
-
+ 
      Returns ``(layer_maps, load_optim)`` where ``layer_maps`` is used to retarget
-@@ -2678,8 +2731,10 @@ def _maybe_setup_gpt_to_hybrid_load(args, ckpt_args, model):
+@@ -2678,8 +2761,10 @@
          # Checkpoints imported by Megatron Bridge may omit training args entirely.
          # Without explicit source-model metadata, keep the regular loading path.
          return None, False
@@ -11155,7 +11233,7 @@ index ed9ed7f..7e2dd7a 100644
      )
      if runtime_is_hybrid == bool(ckpt_pattern):
          return None, False
-@@ -2752,6 +2807,9 @@ def load_checkpoint(
+@@ -2752,6 +2837,9 @@
      model_sharded_state_dict_modifier: Optional[Callable[[Dict], None]] = None,
      *,
      restore_training_state: bool = False,
@@ -11165,7 +11243,7 @@ index ed9ed7f..7e2dd7a 100644
  ):
      """Load a model checkpoint and return the iteration.
      strict (bool): whether to strictly enforce that the keys in
-@@ -2763,6 +2821,12 @@ def load_checkpoint(
+@@ -2763,6 +2851,12 @@
      restore_training_state (bool): restore optimizer, scheduler, rerun and data
          progress. Defaults to False; training resume must explicitly opt in.
          RNG loading remains independently controlled.
@@ -11178,7 +11256,7 @@ index ed9ed7f..7e2dd7a 100644
      skip_load_to_model_and_opt (bool): whether to call `load_state_dict`
          for :attr:`model` and :attr:`optimizer`. In case of running FSDP2 with mcore distributed
          checkpointing, the tensors are already loaded in-place by `_load_base_checkpoint`.
-@@ -2871,7 +2935,7 @@ def load_checkpoint(
+@@ -2871,7 +2965,7 @@
      # Both model-space torch_dist and fsdp_dtensor checkpoints carry model-keyed
      # optimizer state that can be retargeted from GPTModel to HybridModel.
      gpt_compat_layer_maps, gpt_compat_load_optim = (
@@ -11187,19 +11265,42 @@ index ed9ed7f..7e2dd7a 100644
          if ckpt_format in ('torch_dist', 'fsdp_dtensor') and state_dict is not None
          else (None, False)
      )
-@@ -3228,6 +3292,9 @@ def load_checkpoint(
+@@ -3149,9 +3243,20 @@
+                 gen_sd_rerun_state = get_rerun_state_machine().state_dict(
+                     data_iterator=None, ckpt_format=ckpt_format, force=True
+                 )
+-            if not args.no_load_rng:
++            if not args.no_load_rng and not release:
++                legacy_fsdp_rng = not any(
++                    key.startswith(f'rng_state.{rng_state_key_prefix}v2/')
++                    for key in state_dict_metadata
++                )
++                if legacy_fsdp_rng:
++                    print_rank_0(
++                        'WARNING: legacy fsdp_dtensor RNG uses shared PP/TP keys; '
++                        'independent EP/CP rank streams were not preserved. '
++                        'Loading the stored states cannot guarantee exact RNG resume.'
++                    )
+                 gen_sd_rng_state = get_rng_state(
+-                    args.ckpt_format, tp_group, pp_group, dp_cp_group=dp_cp_group, dp_group=dp_group
++                    args.ckpt_format, tp_group, pp_group, dp_cp_group=dp_cp_group, dp_group=dp_group,
++                    key_prefix=rng_state_key_prefix, legacy_fsdp_rng=legacy_fsdp_rng,
+                 )
+         if (
+             restore_training_state
+@@ -3227,6 +3332,9 @@
+     if state_dict is None:
          # Iteration and num_floating_point_operations_so_far default to 0.
          return 0, 0
-
++
 +    if ckpt_type == CheckpointType.LEGACY and validate_rank_local_model_state is not None:
 +        validate_rank_local_model_state(state_dict)
-+
+ 
      # Legacy checkpoints are first read here. Convert the state dict itself so
      # --load-main-params-from-ckpt observes the same rows as model.load_state_dict.
-     validate_glu_layout(state_dict, release)
-@@ -3456,52 +3523,39 @@ def load_checkpoint(
+@@ -3456,52 +3564,39 @@
                  )
-
+ 
              # Load scheduler unless --finetune requests a fresh iteration and LR schedule.
 -            if opt_param_scheduler is not None and not args.finetune:
 -                if 'lr_scheduler' in state_dict:  # backward compatbility
@@ -11281,6 +11382,32 @@ index ed9ed7f..7e2dd7a 100644
          except KeyError as e:
              print_rank_0(
                  'Unable to load optimizer from checkpoint {}. '
+@@ -3557,22 +3652,10 @@
+             graph_safe_rng = tensor_parallel.is_graph_safe_cuda_rng_tracker(cuda_rng_tracker)
+             if 'rng_state' in state_dict:
+                 if args.ckpt_format == 'fsdp_dtensor':
+-                    # FSDP DTensor checkpoints store rng_state in a different format.
+-                    tp_rank = (
+-                        get_pg_rank(tp_group)
+-                        if tp_group is not None
+-                        else mpu.get_tensor_model_parallel_rank()
++                    rng_key = _fsdp_rng_state_key(
++                        tp_group, pp_group, dp_cp_group, rng_state_key_prefix, legacy_fsdp_rng
+                     )
+-                    pp_rank = (
+-                        get_pg_rank(pp_group)
+-                        if pp_group is not None
+-                        else mpu.get_pipeline_model_parallel_rank()
+-                    )
+-                    if f'({pp_rank}, {tp_rank})' in state_dict['rng_state']:
+-                        rng_state = state_dict['rng_state'][f'({pp_rank}, {tp_rank})']
+-                    else:
+-                        print_rank_0('WARNING: RNG state not found for current TP/PP rank')
+-                        rng_state = next(iter(state_dict['rng_state'].values()))
++                    rng_state = state_dict['rng_state'][rng_key]
+                 else:
+                     rng_state = state_dict['rng_state']
+ 
 diff --git a/megatron/bridge/models/glm5next/glm53flash_bridge.py b/megatron/bridge/models/glm5next/glm53flash_bridge.py
 index 902588e..c5a1637 100644
 --- a/megatron/bridge/models/glm5next/glm53flash_bridge.py
